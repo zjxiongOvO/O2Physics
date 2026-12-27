@@ -36,7 +36,6 @@
 #include <TCollection.h>
 #include <TF1.h>
 #include <TFile.h>
-#include <TGrid.h>
 #include <TH1.h>
 #include <TH2.h>
 #include <TList.h>
@@ -129,7 +128,7 @@ enum EOccupancyEstimator {
 };
 
 // *) Main task:
-struct MultiparticleCorrelationsDm { // this name is used in lower-case format, to name the TDirectoryFile in AnalysisResults.root
+struct MultiparticleCorrelationsDm { // this name is used in lower-case format to name the TDirectoryFile in AnalysisResults.root
 
   // *) Base TList to hold all output objects:
   TString sBaseListName = "Default list name"; // yes, I declare it separately, because I need it also later in BailOut() function
@@ -162,6 +161,10 @@ struct MultiparticleCorrelationsDm { // this name is used in lower-case format, 
 
   Configurable<bool> cfUseZFT0vsPV{"cfUseZFT0vsPV", true, "use this cut"};
   Configurable<bool> cfUsePrevRof{"cfUsePrevRof", true, " use this cut"};
+
+  // Basic Run 3 event selection: keeps only real collisions (FT0 vertex trigger, TVX) that are not cut
+  // by a time-frame or ITS readout-frame border ---- always be on for Run 3 data !!
+  Configurable<bool> cfUseSel8{"cfUseSel8", true, "apply the standard Run 3 event selection sel8"};
 
   // 2D correlation cuts:
   Configurable<bool> cfUseCentralityCorrelationCut{"cfUseCentralityCorrelationCut", false, "reject events in which centFT0C and centFT0M differ too much (relative)"};
@@ -198,6 +201,7 @@ struct MultiparticleCorrelationsDm { // this name is used in lower-case format, 
   Configurable<std::vector<float>> cfPt{"cfPt", {0.2, 5.0}, "{min, max} [GeV]"};
   Configurable<bool> cfUseEtaCut{"cfUseEtaCut", true, "apply the eta particle cut (pseudorapidity)"};
   Configurable<std::vector<float>> cfEta{"cfEta", {-0.8, 0.8}, "eta range: {min, max}, with convention: min <= eta < max"};
+  Configurable<float> cfEtaGap{"cfEtaGap", 0.5, "eta gap: <2> with gap pairs tracks with eta < -cfEtaGap with tracks with eta > cfEtaGap, i.e. |delta eta| > 2*cfEtaGap"};
 
   // track-quality and charge cuts (only for reconstructed tracks):
   Configurable<int> cfCharge{"cfCharge", 0, "charge: 0 = both charges (default), 1 = only positive, -1 = only negative"};
@@ -209,6 +213,21 @@ struct MultiparticleCorrelationsDm { // this name is used in lower-case format, 
   Configurable<float> cfDcaXYMax{"cfDcaXYMax", 2.4, "keep tracks with |dcaXY| < this value [cm]"};
   Configurable<bool> cfUseDcaZCut{"cfUseDcaZCut", true, "apply the cut on |dcaZ|"};
   Configurable<float> cfDcaZMax{"cfDcaZMax", 3.2, "keep tracks with |dcaZ| < this value [cm]"};
+
+  // Standard track-quality cuts:
+  // Quality of the TPC track fit: chi2 per TPC cluster. Large values = badly fitted or fake tracks.
+  Configurable<bool> cfUseTpcChi2NClCut{"cfUseTpcChi2NClCut", true, "apply the cut on the TPC chi2 per cluster"};
+  Configurable<float> cfTpcChi2NClMax{"cfTpcChi2NClMax", 4., "keep tracks with tpcChi2NCl < this value"};
+  // Quality of the ITS track fit: chi2 per ITS cluster. Large values = wrong matching between ITS and TPC.
+  Configurable<bool> cfUseItsChi2NClCut{"cfUseItsChi2NClCut", true, "apply the cut on the ITS chi2 per cluster"};
+  Configurable<float> cfItsChi2NClMax{"cfItsChi2NClMax", 36., "keep tracks with itsChi2NCl < this value"};
+  // Number of TPC pad rows the track crosses (out of 159). Few crossed rows = short, often fake or split tracks.
+  Configurable<bool> cfUseTpcNClsCrossedRowsCut{"cfUseTpcNClsCrossedRowsCut", true, "apply the cut on the number of TPC crossed rows"};
+  Configurable<int> cfTpcNClsCrossedRowsMin{"cfTpcNClsCrossedRowsMin", 70, "keep tracks with tpcNClsCrossedRows >= this value"};
+  // Keep only tracks flagged as primary by the central track selection (removes most secondaries from decays and detector material).
+  Configurable<bool> cfUseIsPrimaryTrack{"cfUseIsPrimaryTrack", true, "keep only tracks with isPrimaryTrack() = true"};
+  // Keep only tracks that were used to reconstruct the primary vertex of this collision (removes tracks from other, pile-up collisions).
+  Configurable<bool> cfUseIsPVContributor{"cfUseIsPVContributor", true, "keep only tracks with isPVContributor() = true"};
 
   // binning of the track-quality and charge histograms:
   Configurable<std::vector<float>> cfChargeBins{"cfChargeBins", {3, -1.5, 1.5}, "nBins, min, max"};
@@ -228,11 +247,34 @@ struct MultiparticleCorrelationsDm { // this name is used in lower-case format, 
   // *) Define and initialize all data members to be called in the main process* functions:
   // **) Task configuration:
   struct TaskConfiguration {
-    std::array<bool, EProcess_N> fProcess{}; // see enum EProcess
-    bool fDryRun = false;                    // book all histos and run without filling and calculating anything
-    bool fFillQA = false;                    // book and fill QA histos
-    bool fCentralityRecVsSim = false;        // QA: centrality rec vs. sim
-    bool fMultvsN = false;                   // QA: reference multiplicity vs. nr. of contributors
+    // Fields are ordered by size (4-byte types first, then 1-byte bools) to avoid padding, as required by the code check.
+    // ints and floats (estimators, cut values, run number)
+    int fOccupancyEstimator = ETrackOccupancy;
+    int fCentralityEstimator = ECentFT0C;
+    int fReferenceMultiplicityEstimator = ERefMultTPC;
+    float fSigmaInel = 771.; // sigma inel [fm^2]
+    int fCharge = 0;         // 0 = both, 1 = positive, -1 = negative
+    int fTpcNClsFoundMin = 70;
+    int fItsNClsMin = 5;
+    float fDcaXYMax = 2.4;           // [cm]
+    float fDcaZMax = 3.2;            // [cm]
+    float fTpcChi2NClMax = 4.;       // maximum TPC chi2 per cluster
+    float fItsChi2NClMax = 36.;      // maximum ITS chi2 per cluster
+    float fEtaGap = 0.5;             // half of the eta gap, |delta eta| > 2*fEtaGap
+    int fTpcNClsCrossedRowsMin = 70; // minimum number of TPC crossed rows
+    int fCurrentRunNumber = -1;      // run number of the weights currently in use
+    // arrays of two floats (cut ranges {min, max})
+    std::array<float, 2> fCentralityCorrelationCut = {0.2, 5.}; // {maximum relative difference, floor (%)}
+    std::array<float, 2> fValidationCentrality = {60., 70.};    // {min, max} (%)
+    std::array<float, 2> fOccupancy = {0., 6000.};              // {min, max}
+    std::array<float, 2> fVertexZ = {-10., 10.};                // {min, max} [cm]
+    std::array<float, 2> fPt = {0.2, 5.0};                      // {min, max} [GeV]
+    std::array<float, 2> fEta = {-0.8, 0.8};                    // {min, max}
+    // switches
+    bool fDryRun = false;             // book all histos and run without filling and calculating anything
+    bool fFillQA = false;             // book and fill QA histos
+    bool fCentralityRecVsSim = false; // QA: centrality rec vs. sim
+    bool fMultvsN = false;            // QA: reference multiplicity vs. nr. of contributors
     bool fUseVertexZCut = true;
     bool fUsePtCut = true;
     bool fUseTimeRange = true;
@@ -242,42 +284,29 @@ struct MultiparticleCorrelationsDm { // this name is used in lower-case format, 
     bool fUseITSLayers = true;
     bool fUseZFT0vsPV = true;
     bool fUsePrevRof = true;
-
+    bool fUseSel8 = true; // standard Run 3 event selection
     bool fUseCentralityCorrelationCut = false;
-    std::array<float, 2> fCentralityCorrelationCut = {0.2, 5.}; // {maximum relative difference, floor (%)}
     bool fUseNContribVsRefMultCut = false;
     bool fFillCentFT0CVsFT0M = true;
-    std::array<float, 2> fValidationCentrality = {60., 70.}; // {min, max} (%)
-
     bool fUseOccupancyCut = true;
-    int fOccupancyEstimator = ETrackOccupancy;
-    std::array<float, 2> fOccupancy = {0., 6000.}; // {min, max}
     bool fFillOccupancy = true;
-
-    int fCentralityEstimator = ECentFT0C;
-    int fReferenceMultiplicityEstimator = ERefMultTPC;
-
-    float fSigmaInel = 771.;                     // sigma inel [fm^2]
-    std::array<float, 2> fVertexZ = {-10., 10.}; // {min, max} [cm]
-    std::array<float, 2> fPt = {0.2, 5.0};       // {min, max} [GeV]
     bool fUseEtaCut = true;
-    std::array<float, 2> fEta = {-0.8, 0.8}; // {min, max}
-    int fCharge = 0;                         // 0 = both, 1 = positive, -1 = negative
     bool fUseTpcNClsFoundCut = true;
-    int fTpcNClsFoundMin = 70;
     bool fUseItsNClsCut = true;
-    int fItsNClsMin = 5;
     bool fUseDcaXYCut = true;
-    float fDcaXYMax = 2.4; // [cm]
     bool fUseDcaZCut = true;
-    float fDcaZMax = 3.2;        // [cm]
-    int fCurrentRunNumber = -1;  // run number of the weights currently in use
-    bool fUsePhiWeights = false; // load phi weights
-    bool fUsePtWeights = false;  // load pt weights
-    bool fUseEtaWeights = false; // load eta weights
-    bool fVerbose = false;       // print the values / collision
-
-  } tc; // you have to prepend "tc." for all objects name in this group later in the code
+    bool fUseTpcChi2NClCut = true;
+    bool fUseItsChi2NClCut = true;
+    bool fUseTpcNClsCrossedRowsCut = true;
+    bool fUseIsPrimaryTrack = true;  // only primary tracks
+    bool fUseIsPVContributor = true; // only tracks that contributed to the primary vertex
+    bool fUsePhiWeights = false;     // load phi weights
+    bool fUsePtWeights = false;      // load pt weights
+    bool fUseEtaWeights = false;     // load eta weights
+    bool fVerbose = false;           // print the values / collision
+    // process switches, see enum EProcess
+    std::array<bool, EProcess_N> fProcess{}; // see enum EProcess
+  } tc;                                      // you have to prepend "tc." for all objects name in this group later in the code
 
   // **) Particle histograms:
   struct ParticleHistograms {
@@ -312,8 +341,9 @@ struct MultiparticleCorrelationsDm { // this name is used in lower-case format, 
   // **) Correlations:
   struct Correlations {
     TList* fCorrelationsList = nullptr;
-    TProfile* fProfTwo = nullptr;  // <<2>> = v2{2}^2 vs. centrality (rec)
-    TProfile* fProfFour = nullptr; // <<4>> vs. centrality (rec)
+    TProfile* fProfTwo = nullptr;    // <<2>> = v2{2}^2 vs. centrality (rec)
+    TProfile* fProfFour = nullptr;   // <<4>> vs. centrality (rec)
+    TProfile* fProfTwoGap = nullptr; // <<2>> with eta gap |delta eta| > 2*cfEtaGap vs. centrality (rec)
   } cc;
 
   // **) Q-vectors of the current event: [harmonic 0 - 4][weight power 0 - 4], and the random generator for the subsamples
@@ -463,12 +493,6 @@ struct MultiparticleCorrelationsDm { // this name is used in lower-case format, 
       // File you want to access is in your home directory in AliEn.
       // In this branch, there is a special code to support file access in that case.
 
-      const TGrid* alien = TGrid::Connect("alien", gSystem->Getenv("USER"), "", "");
-      // add #include <TGrid.h> for it to work
-
-      if (!alien) {
-        LOGF(fatal, "\033[1;31m%s at line %d\033[0m", __FUNCTION__, __LINE__);
-      }
       TFile* weightsFile = TFile::Open(Form("alien://%s", filePath), "READ"); // yes, ROOT can open a file transparently, even if it's sitting in AliEn, with this specific syntax
       if (!weightsFile) {
         LOGF(fatal, "\033[1;31m%s at line %d\033[0m", __FUNCTION__, __LINE__);
@@ -628,7 +652,7 @@ struct MultiparticleCorrelationsDm { // this name is used in lower-case format, 
     }
   }
 
-  // Q(n,p), including negative harmonics: Q(-n,p) = conjugate of Q(n,p) !!
+  // Q(n,p), including negative harmonics: Q(-n,p) = conjugate of Q(n,p)
   std::complex<double> qv(int n, int p)
   {
     if (std::abs(n) > KMaxHarmonic || p < 1 || p > KMaxPower) {
@@ -653,6 +677,12 @@ struct MultiparticleCorrelationsDm { // this name is used in lower-case format, 
   template <ERecSim rs, typename T1>
   bool eventCuts(T1 const& collision)
   {
+    // *) sel8: standard Run 3 event selection (real collision, not at a time-frame or ITS readout-frame border)
+    if (tc.fUseSel8) {
+      if (!collision.sel8()) {
+        return false; // if at least one event cut is not satisfied
+      }
+    }
 
     // *) Vertex Z cut
     if (tc.fUseVertexZCut) {
@@ -712,8 +742,8 @@ struct MultiparticleCorrelationsDm { // this name is used in lower-case format, 
     // *) Occupancy cut, convention: min <= occupancy < max (events without occupancy information, value -1, are rejected for min = 0)
     if (tc.fUseOccupancyCut) {
       const float occupancy = getOccupancy(collision);
-      if (!(tc.fOccupancy[0] <= occupancy && occupancy < tc.fOccupancy[1])) {
-        return false; // if at least one event cut is not satisfied
+      if (occupancy < tc.fOccupancy[0] || occupancy >= tc.fOccupancy[1]) { // outside {min, max}
+        return false;                                                      // if at least one event cut is not satisfied
       }
     }
 
@@ -804,6 +834,41 @@ struct MultiparticleCorrelationsDm { // this name is used in lower-case format, 
       // *) DCA to the primary vertex along the beam
       if (tc.fUseDcaZCut) {
         if (!(std::abs(track.dcaZ()) < tc.fDcaZMax)) {
+          return false; // if at least one particle cut is not satisfied
+        }
+      }
+
+      // *) TPC chi2 per cluster: reject badly fitted tracks
+      if (tc.fUseTpcChi2NClCut) {
+        if (!(track.tpcChi2NCl() < tc.fTpcChi2NClMax)) {
+          return false; // if at least one particle cut is not satisfied
+        }
+      }
+
+      // *) ITS chi2 per cluster: reject tracks with a bad ITS-TPC match
+      if (tc.fUseItsChi2NClCut) {
+        if (!(track.itsChi2NCl() < tc.fItsChi2NClMax)) {
+          return false; // if at least one particle cut is not satisfied
+        }
+      }
+
+      // *) number of TPC crossed rows: reject short tracks
+      if (tc.fUseTpcNClsCrossedRowsCut) {
+        if (!(track.tpcNClsCrossedRows() >= tc.fTpcNClsCrossedRowsMin)) {
+          return false; // if at least one particle cut is not satisfied
+        }
+      }
+
+      // *) primary track flag from the central track selection
+      if (tc.fUseIsPrimaryTrack) {
+        if (!track.isPrimaryTrack()) {
+          return false; // if at least one particle cut is not satisfied
+        }
+      }
+
+      // *) track contributed to the primary vertex of this collision
+      if (tc.fUseIsPVContributor) {
+        if (!track.isPVContributor()) {
           return false; // if at least one particle cut is not satisfied
         }
       }
@@ -922,6 +987,12 @@ struct MultiparticleCorrelationsDm { // this name is used in lower-case format, 
     fQvector = {};     // reset the Q-vectors for this event
     int nSelected = 0; // number of tracks that pass all particle cuts
 
+    // Q-vectors of harmonic 2 and sums of weights in the two eta sub-events, for <2> with eta gap
+    std::complex<double> qGapA = 0.; // sub-event A: eta < -fEtaGap
+    std::complex<double> qGapB = 0.; // sub-event B: eta > fEtaGap
+    double wGapA = 0.;
+    double wGapB = 0.;
+
     auto track = tracks.iteratorAt(0); // set the type and scope from one instance
     for (int64_t i = 0; i < tracks.size(); i++) {
 
@@ -966,6 +1037,14 @@ struct MultiparticleCorrelationsDm { // this name is used in lower-case format, 
         // add this particle to the Q-vector
         const double w = getParticleWeight(track.phi(), track.pt(), track.eta());
         fillQvector(track.phi(), w);
+        // add this particle to the sub-event it belongs to (|eta| <= fEtaGap is not used for the gap)
+        if (track.eta() < -tc.fEtaGap) {
+          qGapA += w * std::polar(1., 2. * track.phi());
+          wGapA += w;
+        } else if (track.eta() > tc.fEtaGap) {
+          qGapB += w * std::polar(1., 2. * track.phi());
+          wGapB += w;
+        }
         nSelected++;
 
         if constexpr (rs == ERecAndSim) {
@@ -1011,6 +1090,12 @@ struct MultiparticleCorrelationsDm { // this name is used in lower-case format, 
       if (fourWeight > 0.) {
         const double four = fourParticle(-2, -2, 2, 2).real() / fourWeight;
         cc.fProfFour->Fill(cent, four, fourWeight);
+      }
+
+      // <2> with eta gap: only pairs with one particle from each sub-event, event weight = wGapA * wGapB
+      if (wGapA > 0. && wGapB > 0.) {
+        const double twoGap = (qGapA * std::conj(qGapB)).real() / (wGapA * wGapB);
+        cc.fProfTwoGap->Fill(cent, twoGap, wGapA * wGapB);
       }
     }
 
@@ -1065,6 +1150,8 @@ struct MultiparticleCorrelationsDm { // this name is used in lower-case format, 
 
     tc.fEta[0] = lEtaCut[0];
     tc.fEta[1] = lEtaCut[1];
+    // eta gap: copy value
+    tc.fEtaGap = cfEtaGap;
 
     // charge and track-quality cuts: copy the switches and values
     tc.fCharge = cfCharge;
@@ -1080,6 +1167,14 @@ struct MultiparticleCorrelationsDm { // this name is used in lower-case format, 
     tc.fDcaXYMax = cfDcaXYMax;
     tc.fUseDcaZCut = cfUseDcaZCut;
     tc.fDcaZMax = cfDcaZMax;
+    tc.fUseTpcChi2NClCut = cfUseTpcChi2NClCut;
+    tc.fTpcChi2NClMax = cfTpcChi2NClMax;
+    tc.fUseItsChi2NClCut = cfUseItsChi2NClCut;
+    tc.fItsChi2NClMax = cfItsChi2NClMax;
+    tc.fUseTpcNClsCrossedRowsCut = cfUseTpcNClsCrossedRowsCut;
+    tc.fTpcNClsCrossedRowsMin = cfTpcNClsCrossedRowsMin;
+    tc.fUseIsPrimaryTrack = cfUseIsPrimaryTrack;
+    tc.fUseIsPVContributor = cfUseIsPVContributor;
 
     // technical event cuts: copy the switches
     tc.fUseTimeRange = cfUseTimeRange;
@@ -1089,6 +1184,7 @@ struct MultiparticleCorrelationsDm { // this name is used in lower-case format, 
     tc.fUseITSLayers = cfUseITSLayers;
     tc.fUseZFT0vsPV = cfUseZFT0vsPV;
     tc.fUsePrevRof = cfUsePrevRof;
+    tc.fUseSel8 = cfUseSel8;
 
     // 2D correlation cuts and validation: copy the switches and values
     tc.fUseCentralityCorrelationCut = cfUseCentralityCorrelationCut;
@@ -1144,7 +1240,7 @@ struct MultiparticleCorrelationsDm { // this name is used in lower-case format, 
     }
 
     // *) Book base list:
-    TList* temp = new TList();
+    auto* temp = new TList();
     temp->SetOwner(true);
     fBaseList.setObject(temp);
 
@@ -1182,6 +1278,12 @@ struct MultiparticleCorrelationsDm { // this name is used in lower-case format, 
     cc.fProfFour->GetYaxis()->SetTitle("#LT#LT4#GT#GT");
     cc.fProfFour->Sumw2();
     cc.fCorrelationsList->Add(cc.fProfFour);
+
+    cc.fProfTwoGap = new TProfile("fProfTwoGap", Form("<<2>> with #eta gap |#Delta#eta| > %.1f vs. centrality", 2. * tc.fEtaGap), centBoundaries.size() - 1, centBoundaries.data());
+    cc.fProfTwoGap->GetXaxis()->SetTitle("centrality (%)");
+    cc.fProfTwoGap->GetYaxis()->SetTitle("#LT#LT2#GT#GT_{|#Delta#eta|}");
+    cc.fProfTwoGap->Sumw2();
+    cc.fCorrelationsList->Add(cc.fProfTwoGap);
 
     if (tc.fFillQA) { // only if QA switched on
       qa.fQAHistogramsList = new TList();
